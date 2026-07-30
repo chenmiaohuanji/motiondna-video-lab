@@ -256,6 +256,18 @@ legend { margin-bottom: 12px; color: #bfc3c5; font-size: 11px; }
 .dropzone small { color: var(--faint); }
 .uploaded-file { overflow: hidden; border: 1px solid var(--line); border-radius: 11px; }
 .uploaded-file > .film-frame { height: 330px; }
+.local-video-preview { width: 100%; height: 330px; display: block; object-fit: contain; background: #030405; }
+.representative-frames { height: 74px; padding: 7px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; background: #090c10; border-top: 1px solid var(--line); }
+.representative-frames img { width: 100%; height: 60px; display: block; object-fit: cover; border: 1px solid var(--line); border-radius: 5px; }
+.video-reading { min-height: 330px; display: flex; flex-direction: column; align-items: center; justify-content: center; border: 1px solid rgba(155,140,255,.2); border-radius: 11px; background: radial-gradient(circle, rgba(155,140,255,.07), transparent 42%); text-align: center; }
+.video-reading h2 { margin: 18px 0 7px; font-size: 17px; }
+.video-reading p { max-width: 480px; margin: 0 0 10px; color: var(--muted); line-height: 1.55; }
+.video-reading small { color: var(--faint); }
+.video-error { margin-top: 12px; padding: 13px; display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; border: 1px solid rgba(217,123,123,.24); border-radius: 9px; background: rgba(217,123,123,.06); }
+.video-error > span { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 50%; color: #f0aaaa; background: rgba(217,123,123,.14); font-weight: 700; }
+.video-error b { color: #e7b2b2; font-size: 11px; }
+.video-error p { margin: 4px 0 0; color: #927b7b; font-size: 9px; line-height: 1.45; }
+.video-error button { min-height: 32px; padding: 0 11px; border: 1px solid rgba(217,123,123,.25); border-radius: 7px; color: #e4b1b1; background: transparent; font-size: 9px; }
 .file-info { padding: 15px; display: flex; align-items: center; justify-content: space-between; }
 .file-info h2 { margin: 10px 0 5px; font-size: 14px; }
 .file-info p { margin: 0; color: var(--muted); font-size: 10px; }

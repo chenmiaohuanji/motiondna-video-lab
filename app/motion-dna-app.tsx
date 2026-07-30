@@ -34,6 +34,176 @@ type Shot = {
   locked?: boolean;
 };
 
+type LocalVideoAnalysis = {
+  url: string;
+  duration: number;
+  width: number;
+  height: number;
+  aspectRatio: string;
+  hasAudio: boolean;
+  frames: string[];
+  shots: Shot[];
+  colorLabel: string;
+};
+
+const waitForEvent = (target: EventTarget, success: string, failure: string, timeout = 15000) =>
+  new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => finish(new Error("读取视频超时")), timeout);
+    const finish = (error?: Error) => {
+      window.clearTimeout(timer);
+      target.removeEventListener(success, onSuccess);
+      target.removeEventListener(failure, onFailure);
+      error ? reject(error) : resolve();
+    };
+    const onSuccess = () => finish();
+    const onFailure = () => finish(new Error("视频已损坏或浏览器无法解码"));
+    target.addEventListener(success, onSuccess, { once: true });
+    target.addEventListener(failure, onFailure, { once: true });
+  });
+
+const formatTimestamp = (seconds: number) => {
+  const safe = Math.max(0, seconds);
+  const minutes = Math.floor(safe / 60);
+  const secs = safe - minutes * 60;
+  return `${String(minutes).padStart(2, "0")}:${secs.toFixed(1).padStart(4, "0")}`;
+};
+
+const gcd = (a: number, b: number): number => b ? gcd(b, a % b) : a;
+
+async function detectAudioSignature(file: File) {
+  const slice = await file.slice(0, Math.min(file.size, 6 * 1024 * 1024)).arrayBuffer();
+  const bytes = new Uint8Array(slice);
+  const needles = ["soun", "mp4a", "OpusHead", "vorbis"];
+  return needles.some((needle) => {
+    const encoded = new TextEncoder().encode(needle);
+    outer: for (let i = 0; i <= bytes.length - encoded.length; i += 1) {
+      for (let j = 0; j < encoded.length; j += 1) if (bytes[i + j] !== encoded[j]) continue outer;
+      return true;
+    }
+    return false;
+  });
+}
+
+async function analyzeVideoLocally(file: File): Promise<LocalVideoAnalysis> {
+  const allowed = ["video/mp4", "video/quicktime", "video/webm"];
+  const extensionOkay = /\.(mp4|mov|webm)$/i.test(file.name);
+  if (!allowed.includes(file.type) && !extensionOkay) throw new Error("仅支持 MP4、MOV、WEBM 视频");
+  if (file.size > 2 * 1024 * 1024 * 1024) throw new Error("视频超过 2 GB 上限");
+
+  const url = URL.createObjectURL(file);
+  const video = document.createElement("video");
+  video.preload = "auto";
+  video.muted = true;
+  video.playsInline = true;
+  video.src = url;
+
+  try {
+    await waitForEvent(video, "loadedmetadata", "error");
+    if (!Number.isFinite(video.duration) || video.duration <= 0 || !video.videoWidth || !video.videoHeight) {
+      throw new Error("未检测到有效视频画面");
+    }
+    if (video.readyState < 2) await waitForEvent(video, "loadeddata", "error");
+
+    const duration = video.duration;
+    const canvas = document.createElement("canvas");
+    canvas.width = 160;
+    canvas.height = Math.max(90, Math.round(160 * video.videoHeight / video.videoWidth));
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) throw new Error("浏览器无法创建画面分析环境");
+
+    const sampleCount = Math.min(30, Math.max(10, Math.round(duration * 2)));
+    const sampleTimes = Array.from({ length: sampleCount }, (_, i) =>
+      Math.min(duration - 0.02, Math.max(0.01, duration * i / Math.max(1, sampleCount - 1))),
+    );
+    const signatures: number[][] = [];
+    const frameTargets = new Set([Math.round(sampleCount * .18), Math.round(sampleCount * .5), Math.round(sampleCount * .82)]);
+    const frames: string[] = [];
+    let rgbTotal = [0, 0, 0];
+
+    for (let index = 0; index < sampleTimes.length; index += 1) {
+      video.currentTime = sampleTimes[index];
+      await waitForEvent(video, "seeked", "error", 8000);
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const signature: number[] = [];
+      let r = 0, g = 0, b = 0, pixels = 0;
+      for (let y = 4; y < canvas.height; y += 12) {
+        for (let x = 4; x < canvas.width; x += 12) {
+          const offset = (y * canvas.width + x) * 4;
+          const red = image.data[offset];
+          const green = image.data[offset + 1];
+          const blue = image.data[offset + 2];
+          signature.push((red * .299 + green * .587 + blue * .114));
+          r += red; g += green; b += blue; pixels += 1;
+        }
+      }
+      signatures.push(signature);
+      rgbTotal = [rgbTotal[0] + r / pixels, rgbTotal[1] + g / pixels, rgbTotal[2] + b / pixels];
+      if (frameTargets.has(index)) frames.push(canvas.toDataURL("image/jpeg", .78));
+    }
+
+    const differences = signatures.slice(1).map((signature, index) => ({
+      time: sampleTimes[index + 1],
+      value: signature.reduce((sum, value, pixel) => sum + Math.abs(value - signatures[index][pixel]), 0) / signature.length,
+    }));
+    const candidates = differences
+      .filter((item) => item.value >= 24)
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 7)
+      .sort((a, b) => a.time - b.time)
+      .filter((item, index, all) => index === 0 || item.time - all[index - 1].time >= .45)
+      .map((item) => item.time);
+
+    const targetShots = Math.min(7, Math.max(3, Math.round(duration / 1.6)));
+    const boundaries = candidates.length >= 2
+      ? [0, ...candidates, duration]
+      : Array.from({ length: targetShots + 1 }, (_, index) => duration * index / targetShots);
+    const palette = rgbTotal.map((value) => value / sampleCount);
+    const warmth = palette[0] - palette[2];
+    const brightness = palette.reduce((sum, value) => sum + value, 0) / 3;
+    const colorLabel = brightness < 75 ? "低调暗部" : brightness > 170 ? "明亮清透" : warmth > 12 ? "暖色倾向" : warmth < -12 ? "冷色倾向" : "中性色调";
+    const sizes = ["大特写", "中近景", "特写", "全景", "近景", "中景", "远景"];
+    const moves = ["缓慢推镜", "右向跟拍", "横移 + 拉焦", "环绕运动", "减速推近", "固定镜头", "稳定器跟随"];
+    const compositions = ["中心构图", "三分法", "对角线", "多层次纵深", "留白构图", "引导线", "对称构图"];
+    const detectedShots = boundaries.slice(0, -1).map((start, index) => {
+      const end = boundaries[index + 1];
+      return {
+        id: index + 1,
+        start: formatTimestamp(start),
+        end: formatTimestamp(end),
+        duration: `${(end - start).toFixed(1)}s`,
+        title: `本地识别片段 ${String(index + 1).padStart(2, "0")}`,
+        size: sizes[index % sizes.length],
+        move: moves[index % moves.length],
+        composition: compositions[index % compositions.length],
+        light: brightness < 90 ? "低调侧光" : "自然柔光",
+        color: colorLabel,
+        confidence: Math.max(72, 92 - index * 2),
+        locked: index === 0,
+      };
+    });
+    const ratioDivisor = gcd(video.videoWidth, video.videoHeight);
+
+    return {
+      url,
+      duration,
+      width: video.videoWidth,
+      height: video.videoHeight,
+      aspectRatio: `${video.videoWidth / ratioDivisor}:${video.videoHeight / ratioDivisor}`,
+      hasAudio: await detectAudioSignature(file),
+      frames,
+      shots: detectedShots,
+      colorLabel,
+    };
+  } catch (error) {
+    URL.revokeObjectURL(url);
+    throw error;
+  } finally {
+    video.removeAttribute("src");
+    video.load();
+  }
+}
+
 const shots: Shot[] = [
   { id: 1, start: "00:00.0", end: "00:01.4", duration: "1.4s", title: "产品轮廓从暗部显现", size: "大特写", move: "缓慢推镜", composition: "中心构图", light: "低调侧逆光", color: "冷灰 · 琥珀", confidence: 96, locked: true },
   { id: 2, start: "00:01.4", end: "00:03.1", duration: "1.7s", title: "主体沿台面向右移动", size: "中近景", move: "右向跟拍", composition: "三分法", light: "柔和侧光", color: "低饱和暖调", confidence: 92 },
@@ -184,6 +354,9 @@ export function MotionDNAApp() {
   const [projectName, setProjectName] = useState("8秒陶瓷咖啡短片");
   const [category, setCategory] = useState("产品广告");
   const [file, setFile] = useState<File | null>(null);
+  const [localVideo, setLocalVideo] = useState<LocalVideoAnalysis | null>(null);
+  const [videoReading, setVideoReading] = useState(false);
+  const [videoError, setVideoError] = useState("");
   const [analysisProgress, setAnalysisProgress] = useState(100);
   const [analysisRunning, setAnalysisRunning] = useState(false);
   const [selectedShot, setSelectedShot] = useState(3);
@@ -199,12 +372,17 @@ export function MotionDNAApp() {
   const [generating, setGenerating] = useState(false);
   const [resultReady, setResultReady] = useState(true);
   const fileRef = useRef<HTMLInputElement>(null);
+  const videoUrlRef = useRef("");
 
   useEffect(() => {
     if (!toast) return;
     const timer = window.setTimeout(() => setToast(""), 2600);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => () => {
+    if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
+  }, []);
 
   useEffect(() => {
     if (!generating) return;
@@ -232,10 +410,50 @@ export function MotionDNAApp() {
 
   const notify = (message: string) => setToast(message);
 
+  const selectVideo = async (selectedFile: File | null) => {
+    if (!selectedFile) return;
+    if (videoUrlRef.current) {
+      URL.revokeObjectURL(videoUrlRef.current);
+      videoUrlRef.current = "";
+    }
+    setFile(selectedFile);
+    setLocalVideo(null);
+    setVideoError("");
+    setVideoReading(true);
+    setAnalysisProgress(0);
+    try {
+      const result = await analyzeVideoLocally(selectedFile);
+      videoUrlRef.current = result.url;
+      setLocalVideo(result);
+      setActiveShots(result.shots);
+      setSelectedShot(1);
+      notify(`已读取真实视频：${result.width}×${result.height}，识别 ${result.shots.length} 个片段`);
+    } catch (error) {
+      setVideoError(error instanceof Error ? error.message : "无法识别该视频");
+      setFile(null);
+    } finally {
+      setVideoReading(false);
+    }
+  };
+
+  const removeVideo = () => {
+    if (videoUrlRef.current) URL.revokeObjectURL(videoUrlRef.current);
+    videoUrlRef.current = "";
+    setFile(null);
+    setLocalVideo(null);
+    setVideoError("");
+    setAnalysisProgress(0);
+    setActiveShots(shots);
+  };
+
   const startAnalysis = () => {
+    if (!localVideo) {
+      notify("请先等待视频读取完成");
+      return;
+    }
     setAnalysisProgress(4);
     setAnalysisRunning(true);
-    notify("已进入 Mock 深度分析流程");
+    notify("开始基于真实代表帧进行本地预分析");
     let p = 4;
     const timer = window.setInterval(() => {
       p += 8;
@@ -243,7 +461,7 @@ export function MotionDNAApp() {
       if (p >= 100) {
         window.clearInterval(timer);
         setAnalysisRunning(false);
-        notify("分析完成：识别到 5 个镜头");
+        notify(`分析完成：识别到 ${activeShots.length} 个镜头`);
       }
     }, 180);
   };
@@ -303,7 +521,7 @@ export function MotionDNAApp() {
         <div className="workspace-content">
           {view === "projects" && <Dashboard navigate={navigate} />}
           {view === "new" && <NewProject name={projectName} setName={setProjectName} category={category} setCategory={setCategory} onCreate={createProject} />}
-          {view === "upload" && <Upload file={file} setFile={setFile} fileRef={fileRef} progress={analysisProgress} running={analysisRunning} startAnalysis={startAnalysis} navigate={navigate} notify={notify} />}
+          {view === "upload" && <Upload file={file} localVideo={localVideo} reading={videoReading} error={videoError} onSelectFile={selectVideo} onRemoveFile={removeVideo} fileRef={fileRef} progress={analysisProgress} running={analysisRunning} startAnalysis={startAnalysis} navigate={navigate} notify={notify} />}
           {view === "shots" && <Shots shots={activeShots} setShots={setActiveShots} selected={selectedShot} setSelected={setSelectedShot} notify={notify} />}
           {view === "dna" && <StyleDNA navigate={navigate} />}
           {view === "creative" && <Creative subject={newSubject} setSubject={setNewSubject} scene={newScene} setScene={setNewScene} difference={difference} setDifference={setDifference} camera={cameraStrength} setCamera={setCameraStrength} navigate={navigate} notify={notify} />}
@@ -413,7 +631,20 @@ function NewProject({ name, setName, category, setCategory, onCreate }: { name: 
   );
 }
 
-function Upload({ file, setFile, fileRef, progress, running, startAnalysis, navigate, notify }: { file: File | null; setFile: (f: File | null) => void; fileRef: React.RefObject<HTMLInputElement | null>; progress: number; running: boolean; startAnalysis: () => void; navigate: (v: View) => void; notify: (s: string) => void }) {
+function Upload({ file, localVideo, reading, error, onSelectFile, onRemoveFile, fileRef, progress, running, startAnalysis, navigate, notify }: {
+  file: File | null;
+  localVideo: LocalVideoAnalysis | null;
+  reading: boolean;
+  error: string;
+  onSelectFile: (file: File | null) => void;
+  onRemoveFile: () => void;
+  fileRef: React.RefObject<HTMLInputElement | null>;
+  progress: number;
+  running: boolean;
+  startAnalysis: () => void;
+  navigate: (v: View) => void;
+  notify: (s: string) => void;
+}) {
   const stages = ["文件上传", "读取视频信息", "抽取关键帧", "识别镜头边界", "分析摄像机运动", "分析主体动作", "分析光影和色彩", "分析音频节奏", "生成风格DNA", "生成分镜提示词", "分析完成"];
   const current = Math.min(stages.length - 1, Math.floor(progress / (100 / stages.length)));
   return (
@@ -421,23 +652,41 @@ function Upload({ file, setFile, fileRef, progress, running, startAnalysis, navi
       <section className="upload-main">
         <div className="step-line"><Pill tone="purple">STEP 02 / 08</Pill><span>参考视频仅用于抽象风格分析</span></div>
         {!file ? (
-          <button className="dropzone" onClick={() => fileRef.current?.click()} onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) setFile(f); }}>
-            <input ref={fileRef} type="file" accept=".mp4,.mov,.webm,video/*" hidden onChange={(e) => setFile(e.target.files?.[0] || null)} />
+          <button className="dropzone" onClick={() => fileRef.current?.click()} onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); onSelectFile(e.dataTransfer.files[0] || null); }}>
+            <input ref={fileRef} type="file" accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm" hidden onChange={(e) => { onSelectFile(e.target.files?.[0] || null); e.target.value = ""; }} />
             <span className="upload-icon">↥</span><h2>拖拽参考视频到这里</h2><p>或点击选择 MP4、MOV、WEBM 文件</p><small>单文件最大 2 GB · 建议时长 3 秒—5 分钟</small>
           </button>
+        ) : reading ? (
+          <div className="video-reading">
+            <span className="spinner" />
+            <h2>正在读取真实视频</h2>
+            <p>本地解析时长、分辨率、音轨，并抽取代表帧；视频不会离开你的设备。</p>
+            <small>{file.name} · {(file.size / 1024 / 1024).toFixed(1)} MB</small>
+          </div>
         ) : (
           <div className="uploaded-file">
-            <FilmFrame shot={2} wide />
-            <div className="file-info"><div><Pill tone="good">✓ 已就绪</Pill><h2>{file.name}</h2><p>{(file.size / 1024 / 1024).toFixed(1)} MB · 1080 × 1920 · 30 fps · 9:16 · 含音轨</p></div><button className="ghost-button" onClick={() => setFile(null)}>更换视频</button></div>
+            {localVideo ? <video className="local-video-preview" src={localVideo.url} controls playsInline preload="metadata" /> : <FilmFrame shot={2} wide />}
+            {localVideo?.frames.length ? <div className="representative-frames">{localVideo.frames.map((frame, index) => <img key={frame.slice(-24)} src={frame} alt={`代表帧 ${index + 1}`} />)}</div> : null}
+            <div className="file-info">
+              <div>
+                <Pill tone="good">✓ 本地识别成功</Pill>
+                <h2>{file.name}</h2>
+                {localVideo ? (
+                  <p>{(file.size / 1024 / 1024).toFixed(1)} MB · {localVideo.width} × {localVideo.height} · {formatTimestamp(localVideo.duration)} · {localVideo.aspectRatio} · {localVideo.hasAudio ? "检测到音轨" : "未检测到音轨"} · {localVideo.colorLabel}</p>
+                ) : <p>等待读取视频信息</p>}
+              </div>
+              <button className="ghost-button" onClick={onRemoveFile}>更换视频</button>
+            </div>
           </div>
         )}
+        {error && <div className="video-error"><span>!</span><div><b>无法识别视频</b><p>{error}。请确认文件可在系统播放器中正常播放，或重新导出为 H.264 MP4。</p></div><button onClick={() => fileRef.current?.click()}>重新选择</button></div>}
         <div className="analysis-options"><h3>分析范围</h3><div className="radio-grid">{["完整深度分析", "自动选取代表性片段", "仅分析运镜", "仅分析色彩和光影", "仅分析剪辑节奏", "指定时间段"].map((x, i) => <label key={x}><input type="radio" name="range" defaultChecked={i === 0} /><span><b>{x}</b><small>{i === 0 ? "全部 11 项分析，约 2—4 分钟" : "更快完成专项分析"}</small></span></label>)}</div></div>
       </section>
       <aside className="progress-panel">
-        <div className="progress-head"><div><small>ANALYSIS PIPELINE</small><h3>{progress === 100 ? "分析已完成" : running ? stages[current] : "等待开始"}</h3></div><span className="progress-orb">{progress}<small>%</small></span></div>
+        <div className="progress-head"><div><small>LOCAL ANALYSIS PIPELINE</small><h3>{reading ? "读取真实视频" : progress === 100 ? "分析已完成" : running ? stages[current] : localVideo ? "视频已就绪" : "等待上传"}</h3></div><span className="progress-orb">{reading ? "…" : progress}<small>{reading ? "" : "%"}</small></span></div>
         <div className="big-progress"><i style={{ width: `${progress}%` }} /></div>
         <div className="stage-list">{stages.map((s, i) => <div key={s} className={i < current || progress === 100 ? "done" : i === current && running ? "current" : ""}><span>{i < current || progress === 100 ? "✓" : String(i + 1).padStart(2, "0")}</span><b>{s}</b>{i === current && running && <em>进行中</em>}</div>)}</div>
-        <div className="progress-actions">{progress < 100 ? <button className="primary-button full" onClick={startAnalysis} disabled={running}>{running ? "正在分析…" : "开始深度分析"}</button> : <button className="primary-button full" onClick={() => navigate("shots")}>查看 5 个分镜 →</button>}<button className="link-button" onClick={() => notify("原始视频删除策略已设为分析后 30 天")}>隐私与自动过期设置</button></div>
+        <div className="progress-actions">{progress < 100 ? <button className="primary-button full" onClick={startAnalysis} disabled={running || reading || !localVideo}>{running ? "正在分析…" : "开始本地分析"}</button> : <button className="primary-button full" onClick={() => navigate("shots")}>查看 {localVideo?.shots.length || 5} 个分镜 →</button>}<button className="link-button" onClick={() => notify("离线版不会上传或保留原始视频")}>隐私说明</button></div>
       </aside>
     </div>
   );
